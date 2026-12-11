@@ -9,3 +9,6 @@ ml/spaghetti/runs/
 ml/voice/models/
 ml/models/
 bambu-lab-a1-*
+src/dumme_firmware/firmware/common/secrets.ini
+.pio/
+__pycache__/
