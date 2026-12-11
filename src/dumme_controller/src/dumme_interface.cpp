@@ -2,16 +2,18 @@
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include <algorithm>
+#include <cmath>
+#include <string>
 
 
 namespace dumme_controller
 {
 
-std::string servoCommand(const char joint, int degrees)
+// 0 rad (URDF zero) = servo 90 deg; +/-PI/2 rad = 0..180 deg.
+int radToServoDeg(double rad)
 {
-  degrees = std::clamp(degrees, 0, 180);
-  std::string value = std::to_string(degrees);
-  return std::string(1, joint) + std::string(3 - value.size(), '0') + value + ",";
+  int degrees = static_cast<int>(std::lround(rad * 180.0 / M_PI + 90.0));
+  return std::clamp(degrees, 0, 180);
 }
 
 DummeInterface::DummeInterface()
@@ -168,25 +170,13 @@ hardware_interface::return_type DummeInterface::write(const rclcpp::Time &time,
     return hardware_interface::return_type::OK;
   }
 
-  // NOTE: conversion assumes each joint's 0 rad (URDF zero) corresponds to
-  // the servo's 90 degree center position, with +/-PI/2 rad mapping to the
-  // servo's 0-180 degree mechanical range. Verify this against the real
-  // mounting of each servo - if a joint moves the wrong direction, negate
-  // the (position_commands_.at(i)) term for that joint, the same way the
-  // reference project inverts "shoulder" with a (180 - x) formula.
-  std::string msg;
-
-  int plate = static_cast<int>(((position_commands_.at(0) + (M_PI / 2)) * 180) / M_PI);
-  msg.append(servoCommand('p', plate));
-
-  int shoulder = static_cast<int>(((position_commands_.at(1) + (M_PI / 2)) * 180) / M_PI);
-  msg.append(servoCommand('s', shoulder));
-
-  int elbow = static_cast<int>(((position_commands_.at(2) + (M_PI / 2)) * 180) / M_PI);
-  msg.append(servoCommand('e', elbow));
-
-  int wrist = static_cast<int>(((position_commands_.at(3) + (M_PI / 2)) * 180) / M_PI);
-  msg.append(servoCommand('w', wrist));
+  // Firmware line protocol: "base shoulder elbow wrist\n" in whole degrees.
+  // Joint order matches dumme_ros2_control.xacro. If a real joint moves the
+  // wrong way, negate its command here.
+  std::string msg = std::to_string(radToServoDeg(position_commands_.at(0))) + " " +
+                    std::to_string(radToServoDeg(position_commands_.at(1))) + " " +
+                    std::to_string(radToServoDeg(position_commands_.at(2))) + " " +
+                    std::to_string(radToServoDeg(position_commands_.at(3))) + "\n";
 
   try
   {

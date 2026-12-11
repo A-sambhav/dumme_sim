@@ -1,186 +1,151 @@
 /*
- * Dumm-E arm firmware (ESP32 + 5x MG995 servos)
+ * Dumm-E arm firmware (ESP32 + 5 servos), USB serial to the laptop.
  *
- * 4 logical ROS joints, driven by 5 physical servos:
- *   shoulder_rotation_plate_joint -> 1 servo  ('p')
- *   shoulder_joint                -> 2 servos, mirrored ('s')
- *   elbow_joint                   -> 1 servo  ('e')
- *   wrist_joint                   -> 1 servo  ('w')
+ * 4 joints, 5 servos:
+ *   base      -> GPIO 13
+ *   shoulder  -> GPIO 12 (left) + GPIO 14 (right, mirrored: 180 - x)
+ *   elbow     -> GPIO 27
+ *   wrist     -> GPIO 26
  *
- * Serial protocol (matches dumme_controller's DummeInterface):
- *   "p090,s045,e120,w030,\n"  -- angle in whole degrees, 0-180, per joint
- *
- * IMPORTANT - CALIBRATE BEFORE USE:
- *   - SHOULDER_MIRROR_INVERT: whether the second shoulder servo needs
- *     (180 - angle) instead of the same angle, depends on which way it's
- *     physically mounted relative to the first. Verify on the real arm
- *     before trusting this value.
- *   - SERVO_MIN_DEG / SERVO_MAX_DEG: MG995 servos only travel ~180 degrees
- *     mechanically. These bounds are a hard safety clamp applied in
- *     software regardless of what's requested over serial, so a bad
- *     command from ROS can't strip a servo's gears. Narrow these further
- *     once you've measured each joint's actual safe range on hardware.
+ * Serial 115200, one command per line, whole degrees 0-180:
+ *   "base shoulder elbow wrist\n"   e.g. "90 45 120 30"
+ *   "base shoulder elbow\n"         (old 3-value form, wrist unchanged)
+ * Replies "OK b s e w" or "ERR <reason>". A garbled line never moves a servo.
+ * Servos step 1 degree every STEP_MS toward the target without blocking serial.
  */
 
 #include <Arduino.h>
 #include <ESP32Servo.h>
 
-// ---- Pin assignment: update to match your actual wiring ----
-#define SERVO_PLATE_PIN        13
-#define SERVO_SHOULDER_L_PIN   12
-#define SERVO_SHOULDER_R_PIN   14
-#define SERVO_ELBOW_PIN        27
-#define SERVO_WRIST_PIN        26
+#define PIN_BASE        13
+#define PIN_SHOULDER_L  12
+#define PIN_SHOULDER_R  14
+#define PIN_ELBOW       27
+#define PIN_WRIST       26
 
-// ---- Starting pose (degrees) ----
-#define PLATE_START      90
-#define SHOULDER_START    90
-#define ELBOW_START        90
-#define WRIST_START        90
+#define PULSE_MIN_US   500
+#define PULSE_MAX_US  2400
+#define START_DEG       90
+#define STEP_MS          5
 
-// ---- Safety clamp: MG995 mechanical range is ~180 deg. Verify/tighten these. ----
-#define SERVO_MIN_DEG        0
-#define SERVO_MAX_DEG      180
+enum { BASE, SHOULDER, ELBOW, WRIST, N_JOINTS };
 
-// ---- TODO: verify on hardware. If the mirrored shoulder servo moves the
-//      wrong direction relative to the first, flip this to true/false. ----
-#define SHOULDER_MIRROR_INVERT true
+Servo base_s, shoulder_l, shoulder_r, elbow_s, wrist_s;
 
-Servo plate;
-Servo shoulder_l;
-Servo shoulder_r;
-Servo elbow;
-Servo wrist;
+int current_deg[N_JOINTS] = {START_DEG, START_DEG, START_DEG, START_DEG};
+int target_deg[N_JOINTS]  = {START_DEG, START_DEG, START_DEG, START_DEG};
 
-uint8_t idx = 0;
-uint8_t val_idx = 0;
-char value[4] = "000";
+char line[64];
+size_t line_len = 0;
+bool line_overflow = false;
+unsigned long last_step_ms = 0;
 
-
-int clamp_deg(int deg)
+void writeJoint(int joint, int deg)
 {
-  if (deg < SERVO_MIN_DEG) return SERVO_MIN_DEG;
-  if (deg > SERVO_MAX_DEG) return SERVO_MAX_DEG;
-  return deg;
-}
-
-/*
- * Moves a given servo smoothly from its current position to a goal position.
- */
-void reach_goal(Servo& motor, int goal)
-{
-  goal = clamp_deg(goal);
-  if (goal >= motor.read())
+  switch (joint)
   {
-    for (int pos = motor.read(); pos <= goal; pos += 1)
-    {
-      motor.write(pos);
-      delay(5);
-    }
-  }
-  else
-  {
-    for (int pos = motor.read(); pos >= goal; pos -= 1)
-    {
-      motor.write(pos);
-      delay(5);
-    }
+    case BASE:     base_s.write(deg); break;
+    case SHOULDER: shoulder_l.write(deg); shoulder_r.write(180 - deg); break;
+    case ELBOW:    elbow_s.write(deg); break;
+    case WRIST:    wrist_s.write(deg); break;
   }
 }
 
-void reach_shoulder_goal(int goal)
+void handleLine(const char *text)
 {
-  goal = clamp_deg(goal);
-  int start_l = shoulder_l.read();
-  int steps = abs(goal - start_l);
+  int v[N_JOINTS];
+  char extra;
+  int n = sscanf(text, "%d %d %d %d %c", &v[0], &v[1], &v[2], &v[3], &extra);
 
-  for (int i = 0; i <= steps; i++)
+  if (n == 3)
   {
-    int pos_l = start_l + (goal >= start_l ? i : -i);
-    int pos_r = SHOULDER_MIRROR_INVERT ? (180 - pos_l) : pos_l;
-    shoulder_l.write(pos_l);
-    shoulder_r.write(pos_r);
-    delay(5);
+    v[WRIST] = target_deg[WRIST];
+  }
+  else if (n != 4)
+  {
+    Serial.print("ERR expected 'base shoulder elbow wrist', got: ");
+    Serial.println(text);
+    return;
+  }
+
+  for (int i = 0; i < N_JOINTS; i++)
+  {
+    if (v[i] < 0 || v[i] > 180)
+    {
+      Serial.print("ERR value out of 0-180: ");
+      Serial.println(text);
+      return;
+    }
+  }
+
+  for (int i = 0; i < N_JOINTS; i++) target_deg[i] = v[i];
+
+  Serial.printf("OK %d %d %d %d\n", v[0], v[1], v[2], v[3]);
+}
+
+void readSerial()
+{
+  while (Serial.available())
+  {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n')
+    {
+      line[line_len] = '\0';
+      if (line_overflow)      Serial.println("ERR line too long");
+      else if (line_len > 0)  handleLine(line);
+      line_len = 0;
+      line_overflow = false;
+    }
+    else if (line_len < sizeof(line) - 1)
+    {
+      line[line_len++] = c;
+    }
+    else
+    {
+      line_overflow = true;
+    }
+  }
+}
+
+void stepServos()
+{
+  unsigned long now = millis();
+  if (now - last_step_ms < STEP_MS) return;
+  last_step_ms = now;
+
+  for (int i = 0; i < N_JOINTS; i++)
+  {
+    if (current_deg[i] == target_deg[i]) continue;
+    current_deg[i] += (target_deg[i] > current_deg[i]) ? 1 : -1;
+    writeJoint(i, current_deg[i]);
   }
 }
 
 void setup()
 {
-  plate.attach(SERVO_PLATE_PIN);
-  shoulder_l.attach(SERVO_SHOULDER_L_PIN);
-  shoulder_r.attach(SERVO_SHOULDER_R_PIN);
-  elbow.attach(SERVO_ELBOW_PIN);
-  wrist.attach(SERVO_WRIST_PIN);
-
-  plate.write(PLATE_START);
-  shoulder_l.write(SHOULDER_START);
-  shoulder_r.write(SHOULDER_MIRROR_INVERT ? (180 - SHOULDER_START) : SHOULDER_START);
-  elbow.write(ELBOW_START);
-  wrist.write(WRIST_START);
-
   Serial.begin(115200);
-  Serial.setTimeout(1);
+
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+
+  Servo *servos[] = {&base_s, &shoulder_l, &shoulder_r, &elbow_s, &wrist_s};
+  int pins[] = {PIN_BASE, PIN_SHOULDER_L, PIN_SHOULDER_R, PIN_ELBOW, PIN_WRIST};
+  for (int i = 0; i < 5; i++)
+  {
+    servos[i]->setPeriodHertz(50);
+    servos[i]->attach(pins[i], PULSE_MIN_US, PULSE_MAX_US);
+  }
+
+  for (int i = 0; i < N_JOINTS; i++) writeJoint(i, START_DEG);
+
+  Serial.println("Dumm-E ready: send 'base shoulder elbow wrist'");
 }
 
 void loop()
 {
-  if (Serial.available())
-  {
-    char chr = Serial.read();
-
-    if (chr == 'p')
-    {
-      idx = 0;
-      val_idx = 0;
-    }
-    else if (chr == 's')
-    {
-      idx = 1;
-      val_idx = 0;
-    }
-    else if (chr == 'e')
-    {
-      idx = 2;
-      val_idx = 0;
-    }
-    else if (chr == 'w')
-    {
-      idx = 3;
-      val_idx = 0;
-    }
-    else if (chr == ',')
-    {
-      int val = atoi(value);
-      if (idx == 0)
-      {
-        reach_goal(plate, val);
-      }
-      else if (idx == 1)
-      {
-        reach_shoulder_goal(val);
-      }
-      else if (idx == 2)
-      {
-        reach_goal(elbow, val);
-      }
-      else if (idx == 3)
-      {
-        reach_goal(wrist, val);
-      }
-
-      value[0] = '0';
-      value[1] = '0';
-      value[2] = '0';
-      value[3] = '\0';
-      val_idx = 0;
-    }
-    else
-    {
-      if (val_idx < 3)
-      {
-        value[val_idx] = chr;
-        val_idx++;
-      }
-    }
-  }
+  readSerial();
+  stepServos();
 }
