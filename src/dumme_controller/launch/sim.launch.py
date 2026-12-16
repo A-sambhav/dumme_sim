@@ -16,6 +16,7 @@ def generate_launch_description():
 
     interaction:=True swaps the joint sliders for Dumm-E's behaviours
     (person detector, "hi"/"dummy" voice commands, wave / look / search).
+    wall:=True mounts Dumm-E on its 3D-printed wall shelf above the printer.
     """
 
     camera_view = LaunchConfiguration("camera_view")
@@ -33,6 +34,12 @@ def generate_launch_description():
         description="Run the interaction behaviours instead of the joint sliders",
     )
 
+    wall_arg = DeclareLaunchArgument(
+        name="wall",
+        default_value="False",
+        description="Put Dumm-E on its 3D-printed wall shelf above the printer",
+    )
+
     voice_arg = DeclareLaunchArgument(
         name="voice",
         default_value="True",
@@ -46,7 +53,8 @@ def generate_launch_description():
                 "launch",
                 "gazebo.launch.py",
             )
-        )
+        ),
+        launch_arguments={"wall": LaunchConfiguration("wall")}.items(),
     )
 
     # Controller spawners need Gazebo's controller_manager to be up first.
@@ -103,6 +111,7 @@ def generate_launch_description():
         [
             camera_view_arg,
             interaction_arg,
+            wall_arg,
             voice_arg,
             gazebo,
             slider_controller,

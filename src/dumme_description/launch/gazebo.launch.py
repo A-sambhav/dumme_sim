@@ -9,11 +9,15 @@ from launch.actions import (
     IncludeLaunchDescription,
     SetEnvironmentVariable,
 )
-from launch.substitutions import Command, LaunchConfiguration
+from launch.substitutions import Command, LaunchConfiguration, PythonExpression
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+
+# Shelf top height in worlds/dumme_wall_world.sdf (keep the two equal).
+WALL_MOUNT_Z = "0.45"
 
 
 def generate_launch_description():
@@ -32,9 +36,20 @@ def generate_launch_description():
         description="Absolute path to robot URDF/Xacro file",
     )
 
+    wall = LaunchConfiguration("wall")
+    wall_arg = DeclareLaunchArgument(
+        name="wall",
+        default_value="False",
+        description="Put Dumm-E on its 3D-printed wall shelf (dumme_wall_world.sdf)",
+    )
+
+    default_world = os.path.join(dumme_description, "worlds", "dumme_world.sdf")
+    wall_world = os.path.join(dumme_description, "worlds", "dumme_wall_world.sdf")
     world_arg = DeclareLaunchArgument(
         name="world",
-        default_value=os.path.join(dumme_description, "worlds", "dumme_world.sdf"),
+        default_value=PythonExpression(
+            ["'", wall_world, "' if '", wall, "' == 'True' else '", default_world, "'"]
+        ),
         description="SDF world (default has the Bambu Lab A1 printer); 'empty.sdf' for none",
     )
 
@@ -71,6 +86,8 @@ def generate_launch_description():
                 " is_sim:=True",
                 " is_ignition:=",
                 is_ignition,
+                " mount_z:=",
+                PythonExpression(["'", WALL_MOUNT_Z, "' if '", wall, "' == 'True' else '0.0'"]),
             ]
         ),
         value_type=str,
@@ -137,6 +154,7 @@ def generate_launch_description():
     return LaunchDescription(
         [
             model_arg,
+            wall_arg,
             world_arg,
             gazebo_resource_path,
             ign_resource_path,

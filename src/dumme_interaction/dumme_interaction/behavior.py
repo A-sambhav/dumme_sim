@@ -2,19 +2,30 @@
 """Dumm-E's social behaviours, driven by voice commands and the person detector.
 
   "hi"     -> turn to face the person (if one is in view) and wave
+  "hey_dumme" -> find the person (sweeping the base if they are not in view),
+              turn to face them and wave, then follow them for `track_time` s
   "dumme"  -> look at the person and follow them for `track_time` seconds;
               if nobody is in view, sweep the base around to search for them
+  "printer"-> look at the 3D printer, watch the spaghetti detector for a few
+              seconds and publish the print status (also every
+              `printer_check_period` s while idle)
   "record" -> lock the arm where it is and record the camera to a video file
               (ignores "hi"/"dumme" until released)
   "release"-> stop recording and unlock
 
 Subscribes:
-  /voice/command          (std_msgs/String)            "hi" | "dumme" | "record" | "release"
+  /voice/command          (std_msgs/String)            "hi" | "dumme" | "hey_dumme" | "printer" | "record" | "release"
+  /spaghetti_detector/detections (vision_msgs/Detection2DArray)  what is on the print bed
   /person_detector/target (geometry_msgs/PointStamped)  angles of the closest person
   /joint_states           (sensor_msgs/JointState)
 Publishes:
   /arm_controller/joint_trajectory (trajectory_msgs/JointTrajectory)
-  ~/state                          (std_msgs/String)  idle | search | track | wave | record
+  ~/state                          (std_msgs/String)  idle | search | track | wave | printer | record
+  /printer/status                  (std_msgs/String, latched)
+      ok      - a print is on the bed and no failure is seen
+      failed  - spaghetti / print error seen
+      empty   - nothing on the bed
+      unknown - no frames from the spaghetti detector (is it running?)
 Calls:
   /video_recorder/record (std_srvs/SetBool)
 
@@ -28,10 +39,12 @@ import rclpy
 from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import PointStamped
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+from vision_msgs.msg import Detection2DArray
 
 JOINTS = ["shoulder_rotation_plate_joint", "shoulder_joint", "elbow_joint", "wrist_joint"]
 PAN, ELBOW, WRIST = 0, 2, 3
@@ -64,6 +77,16 @@ class Behavior(Node):
         # URDF joint velocity limit is 1 rad/s; going faster makes Gazebo's
         # position loop overshoot and stick, and is rough on real servos.
         self.declare_parameter("max_speed", 0.9)        # rad/s per joint
+        # Printer check: arm pose that puts the whole print bed in the camera
+        # (sim, arm on the floor: base 0 faces the printer, wrist tilted down).
+        self.declare_parameter("printer_pose", [0.0, 1.309, 0.0, 2.2])
+        self.declare_parameter("printer_check_period", 300.0)  # s between checks while idle; 0 = only on voice
+        self.declare_parameter("printer_first_check", 10.0)    # s after start-up
+        self.declare_parameter("printer_settle", 1.0)    # s to hold still once in the pose
+        self.declare_parameter("printer_pose_tol", 0.05)  # rad: arm counts as in the pose
+        self.declare_parameter("printer_max_wait", 10.0)  # s to reach the pose before watching anyway
+        self.declare_parameter("printer_watch_time", 4.0)  # s of detector frames to judge on
+        self.declare_parameter("printer_min_frac", 0.4)  # fraction of frames a class must be in
 
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         self.look = list(p("look_pose"))
@@ -79,6 +102,14 @@ class Behavior(Node):
         self.wave_period = float(p("wave_period"))
         self.wave_count = int(p("wave_count"))
         self.max_speed = float(p("max_speed"))
+        self.printer_pose = [float(v) for v in p("printer_pose")]
+        self.printer_period = float(p("printer_check_period"))
+        self.printer_first = float(p("printer_first_check"))
+        self.printer_settle = float(p("printer_settle"))
+        self.printer_tol = float(p("printer_pose_tol"))
+        self.printer_max_wait = float(p("printer_max_wait"))
+        self.printer_watch = float(p("printer_watch_time"))
+        self.printer_min_frac = float(p("printer_min_frac"))
 
         self.joints = None         # measured positions
         self.cmd = None            # last commanded positions
@@ -90,16 +121,30 @@ class Behavior(Node):
         self.after_wave = "idle"
         self.sweep_dir = 1.0
         self.sweep_turns = 0
+        self.wave_when_found = False  # "hey dummy": wave once the search finds someone
+        self.next_printer_check = None  # set once the arm is ready
+        self.printer_move_start = 0.0
+        self.printer_watch_start = None  # set once the arm is still in the printer pose
+        self.printer_watch_end = 0.0
+        self.printer_return = None     # pose to go back to after a check
+        self.printer_frames = 0
+        self.printer_hits = {"failed": 0, "part": 0}
 
         self.traj_pub = self.create_publisher(JointTrajectory, "/arm_controller/joint_trajectory", 10)
         self.state_pub = self.create_publisher(String, "~/state", 10)
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.printer_pub = self.create_publisher(String, "/printer/status", latched)
+        self.create_subscription(
+            Detection2DArray, "/spaghetti_detector/detections", self.on_print_detections, 10
+        )
         self.create_subscription(JointState, "/joint_states", self.on_joints, 10)
         self.create_subscription(String, "/voice/command", self.on_command, 10)
         self.create_subscription(PointStamped, "/person_detector/target", self.on_target, 10)
         self.recorder = self.create_client(SetBool, "/video_recorder/record")
         self.create_timer(0.1, self.tick)
         self.get_logger().info(
-            'Ready: "hi" = wave, "dummy" = look at me, "start recording" / "release" = lock + record'
+            'Ready: "hey dummy" = find me and wave, "hi" = wave, "dummy" = look at me, '
+            '"printer" = check the print, "start recording" / "release" = lock + record'
         )
 
     # ---------------------------------------------------------------- helpers
@@ -148,6 +193,7 @@ class Behavior(Node):
         if first:  # get into the ready pose once the controller is up
             self.cmd = list(self.joints)
             self.look_at(0.0, self.look[WRIST], 3.0)
+            self.next_printer_check = self.now() + self.printer_first
 
     def on_command(self, msg: String):
         if self.cmd is None:
@@ -162,7 +208,17 @@ class Behavior(Node):
         if self.state == "record":
             self.get_logger().info(f'ignoring "{cmd}": locked for recording, say "release" first')
             return
-        if cmd == "hi":
+        self.wave_when_found = False
+        if cmd == "printer":
+            self.check_printer()
+        elif cmd == "hey_dumme":
+            self.track_until = self.now() + self.track_time
+            if self.person_visible():
+                self.wave()  # turns to face them first; tracks afterwards
+            else:
+                self.wave_when_found = True
+                self.start_search()
+        elif cmd == "hi":
             self.wave()
         elif cmd == "dumme":
             self.track_until = self.now() + self.track_time
@@ -178,6 +234,10 @@ class Behavior(Node):
         self.target_time = self.now()
         if self.state == "search":
             self.look_at(self.joints[PAN], self.cmd[WRIST], 0.3)  # stop where it is
+            if self.wave_when_found:
+                self.wave_when_found = False
+                self.wave()  # faces the person, waves, then tracks
+                return
             self.set_state("track")
         if self.state != "track" or self.cmd is None:
             return
@@ -187,13 +247,59 @@ class Behavior(Node):
         # person right of centre (x > 0) -> pan +; above centre (y < 0) -> wrist +
         self.look_at(self.cmd[PAN] + self.gain * x, self.cmd[WRIST] - self.gain * y, 0.25)
 
+    def on_print_detections(self, msg: Detection2DArray):
+        now = self.now()
+        start = self.printer_watch_start
+        if self.state != "printer" or start is None or not start <= now <= self.printer_watch_end:
+            return
+        names = {d.results[0].hypothesis.class_id for d in msg.detections if d.results}
+        self.printer_frames += 1
+        self.printer_hits["failed"] += bool(names & {"spaghetti", "error"})
+        self.printer_hits["part"] += "part" in names
+
     # ------------------------------------------------------------- behaviours
+    def check_printer(self):
+        """Turn to the printer and start watching it; tick() reports the result."""
+        if self.state != "printer":
+            self.printer_return = list(self.cmd)
+        self.track_until = 0.0
+        self.send([(self.printer_pose, 1.0)])
+        # Gazebo's position loop (and real servos) overshoot and swing for a
+        # while: only start watching once the arm has actually got there.
+        self.printer_move_start = self.now()
+        self.printer_watch_start = None
+        self.printer_frames = 0
+        self.printer_hits = {"failed": 0, "part": 0}
+        self.set_state("printer")
+
+    def finish_printer_check(self):
+        n = self.printer_frames
+        if n == 0:
+            status = "unknown"
+        elif self.printer_hits["failed"] >= self.printer_min_frac * n:
+            status = "failed"
+        elif self.printer_hits["part"] >= self.printer_min_frac * n:
+            status = "ok"
+        else:
+            status = "empty"
+        hits = ", ".join(f"{k} {v}/{n}" for k, v in self.printer_hits.items())
+        text = f"PRINTER STATUS: {status} ({hits} frames)"
+        if status in ("failed", "unknown"):  # rclpy: one severity per call site
+            self.get_logger().warn(text)
+        else:
+            self.get_logger().info(text)
+        self.printer_pub.publish(String(data=status))
+        self.next_printer_check = self.now() + self.printer_period
+        self.send([(self.printer_return or self.look, 1.0)])
+        self.set_state("idle")
+
     def start_recording(self):
         if self.state == "record":
             return
         # Lock exactly where the arm is now (also cuts a wave or search short).
         self.send([(list(self.joints), 0.3)])
         self.track_until = 0.0
+        self.wave_when_found = False
         self.set_state("record")
         self.call_recorder(True)
 
@@ -250,7 +356,22 @@ class Behavior(Node):
         if self.cmd is None:
             return
         now = self.now()
-        if self.state == "wave":
+        if self.state == "idle":
+            if (self.printer_period > 0 and self.next_printer_check is not None
+                    and now >= self.next_printer_check):
+                self.check_printer()
+        elif self.state == "printer":
+            if self.printer_watch_start is None:
+                err = max(abs(a - b) for a, b in zip(self.joints, self.printer_pose))
+                late = now - self.printer_move_start > self.printer_max_wait
+                if err < self.printer_tol or late:
+                    if late:
+                        self.get_logger().warn(f"arm still {err:.2f} rad off the printer pose, watching anyway")
+                    self.printer_watch_start = now + self.printer_settle
+                    self.printer_watch_end = self.printer_watch_start + self.printer_watch
+            elif now >= self.printer_watch_end:
+                self.finish_printer_check()
+        elif self.state == "wave":
             if now >= self.wave_end:
                 self.set_state(self.after_wave)
         elif self.state == "track":
@@ -262,6 +383,7 @@ class Behavior(Node):
         elif self.state == "search":
             if now > self.track_until:
                 self.get_logger().info("could not find anyone")
+                self.wave_when_found = False
                 self.look_at(0.0, self.look[WRIST], 2.0)
                 self.set_state("idle")
                 return

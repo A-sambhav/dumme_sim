@@ -1,4 +1,4 @@
-"""Person detector + video recorder + voice keywords + behaviour node.
+"""Person + spaghetti detectors + video recorder + voice keywords + behaviour node.
 
   ros2 launch dumme_interaction interaction.launch.py            # real robot
   ros2 launch dumme_controller sim.launch.py interaction:=True   # in Gazebo
@@ -12,7 +12,7 @@ from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -40,13 +40,19 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("record_fps", default_value="15.0",
                               description="Camera frame rate (Gazebo camera: 15)"),
+        DeclareLaunchArgument("printer_check_period", default_value="300.0",
+                              description="s between printer checks while idle (0 = voice only)"),
+        DeclareLaunchArgument("printer_pose", default_value="[0.0, 1.309, 0.0, 2.2]",
+                              description="arm joints that put the print bed in the camera"),
         DeclareLaunchArgument(
             "vosk_model",
             default_value=str(ws / "ml" / "voice" / "models" / "vosk-model-small-en-us-0.15"),
         ),
     ]
 
-    person_detector = IncludeLaunchDescription(
+    # Each detector launch declares its own model_path / rate_hz / conf; scope
+    # them in a GroupAction so one's defaults don't leak into the other.
+    person_detector = GroupAction([IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(get_package_share_directory("dumme_vision"), "launch",
                          "person_detector.launch.py")
@@ -55,7 +61,18 @@ def generate_launch_description():
             "use_sim_time": use_sim_time,
             "python": LaunchConfiguration("python"),
         }.items(),
-    )
+    )])
+
+    spaghetti_detector = GroupAction([IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(get_package_share_directory("dumme_vision"), "launch",
+                         "spaghetti_detector.launch.py")
+        ),
+        launch_arguments={
+            "use_sim_time": use_sim_time,
+            "python": LaunchConfiguration("python"),
+        }.items(),
+    )])
 
     voice = Node(
         package="dumme_interaction",
@@ -86,7 +103,13 @@ def generate_launch_description():
         package="dumme_interaction",
         executable="behavior.py",
         output="screen",
-        parameters=[{"use_sim_time": use_sim_time}],
+        parameters=[{
+            "use_sim_time": use_sim_time,
+            "printer_check_period": LaunchConfiguration("printer_check_period"),
+            "printer_pose": LaunchConfiguration("printer_pose"),
+        }],
     )
 
-    return LaunchDescription(args + [person_detector, recorder, voice, behavior])
+    return LaunchDescription(
+        args + [person_detector, spaghetti_detector, recorder, voice, behavior]
+    )

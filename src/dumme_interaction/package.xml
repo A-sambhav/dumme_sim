@@ -16,6 +16,7 @@
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>trajectory_msgs</exec_depend>
   <exec_depend>std_srvs</exec_depend>
+  <exec_depend>vision_msgs</exec_depend>
   <exec_depend>builtin_interfaces</exec_depend>
   <exec_depend>dumme_vision</exec_depend>
   <exec_depend>ros2launch</exec_depend>

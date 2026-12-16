@@ -4,6 +4,7 @@ Dumm-E's social behaviours, driven by voice and the wrist camera.
 
 | You say | Dumm-E does |
 |---|---|
+| "hey dummy" | finds you (sweeps its base if you are not in view), turns to face you and waves, then follows you for 20 s |
 | "hi" / "hello" / "hey" | turns to face you (if you are in view) and waves |
 | "dummy" (Dumm-E) | looks at your face and follows you for 20 s; if you are not in view it sweeps its base around to find you |
 | "(hey dummy) start recording" | locks the arm where it is and records the camera to `~/dumme_recordings/dumme_<date>_<time>.mp4`; ignores "hi"/"dummy" while locked |
@@ -32,6 +33,7 @@ Without a microphone:
 ```bash
 ros2 topic pub --once /voice/command std_msgs/msg/String "{data: dumme}"
 ros2 topic pub --once /voice/command std_msgs/msg/String "{data: hi}"
+ros2 topic pub --once /voice/command std_msgs/msg/String "{data: hey_dumme}"
 ros2 topic pub --once /voice/command std_msgs/msg/String "{data: record}"
 ros2 topic pub --once /voice/command std_msgs/msg/String "{data: release}"
 ```
@@ -41,7 +43,7 @@ In Gazebo, drag the person around (translate tool) to watch it follow / search.
 ## Nodes
 
 - `voice_listener.py` (venv python): `arecord` -> Vosk small English model with a
-  keyword-only grammar -> `/voice/command` (`hi` | `dumme` | `record` | `release`).
+  keyword-only grammar -> `/voice/command` (`hi` | `dumme` | `hey_dumme` | `record` | `release`).
   Offline. Keywords need confidence >= `min_conf` (0.9), which rejects ordinary
   chatter. Recording phrases win, so "hey dummy start recording" doesn't also wave.
 - `dumme_vision/person_detector.py` (venv python): COCO YOLOv8n, people only, 5 Hz ->

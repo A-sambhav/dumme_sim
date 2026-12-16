@@ -9,7 +9,9 @@ Publishes /voice/command (std_msgs/String), one command per utterance:
   "release"  <- "release" / "stop recording"
   "record"   <- "(hey dummy) start recording" / "record"
   "hi"       <- "hi" / "hello" / "hey"           } both can come from one utterance,
-  "dumme"    <- "dummy"                            } e.g. "hey dummy"
+  "dumme"    <- "dummy"                            }
+  "hey_dumme"<- "hey dummy" (both in one utterance): find the person, then wave
+  "printer"  <- "printer" / "print status" (wins over greetings): check the print
 Recording commands win over greetings, so "hey dummy start recording" only
 records instead of also waving and tracking.
 
@@ -40,6 +42,9 @@ WORDS = {
     "record": "record",
     "recording": "record",
     "release": "release",
+    "printer": "printer",
+    "print": "printer",
+    "status": "printer",
     "start": None,  # recognised so "start recording" isn't [unk] noise
     "stop": None,   # "stop recording" -> release
 }
@@ -93,6 +98,10 @@ class VoiceListener(Node):
             return ["release"]
         if "record" in cmds:
             return ["record"]
+        if "printer" in cmds:
+            return ["printer"]  # "(hey dummy) printer / print status": check the print
+        if "hi" in cmds and "dumme" in cmds:
+            return ["hey_dumme"]  # find the person, then wave
         return [c for c in ("hi", "dumme") if c in cmds]
 
     def on_result(self, result):

@@ -24,6 +24,7 @@ class Camera:
     """Keeps only the newest frame from the MJPEG stream."""
 
     def __init__(self, url):
+        self.url = url
         self.cap = cv2.VideoCapture(url)
         if not self.cap.isOpened():
             raise SystemExit(f"cannot open camera stream {url}")
@@ -45,8 +46,12 @@ class Camera:
             if ok:
                 with self.lock:
                     self.frame, self.stamp = frame, time.time()
+            else:  # stream dropped (camera restarted?): reconnect
+                self.cap.release()
+                time.sleep(1.0)
+                self.cap = cv2.VideoCapture(self.url)
 
-    def fresh(self, after, timeout=3.0):
+    def fresh(self, after, timeout=15.0):
         """First frame captured after time `after`."""
         end = time.time() + timeout
         while time.time() < end:
@@ -71,7 +76,8 @@ class Arm:
                 break
         else:
             raise SystemExit("ground board never paired with the arm")
-        self.pose = [90, 90, 90, 90]
+        # Start from where the arm really is: "# STATUS b s e w ..."
+        self.pose = [int(v) for v in line.split()[2:6]]
 
     def wait_still(self, timeout=5.0):
         """Waits until the arm reports moving=0 (its moves are smooth, not instant)."""
