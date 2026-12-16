@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Everyday Dumm-E commands in one place.  Usage: tools/dumme <command> [args]
+#
+#   dashboard [args]     web dashboard on http://localhost:8080 (args go to server.py)
+#   ports                which /dev/ttyUSB* is the ground board / arm (reads the boot banner)
+#   status [port]        one '?' to the arm, prints its STATUS line
+#   move b s e w [port]  move the arm (0-180 each)
+#   cam                  is the wrist camera up? (status page)
+#   flash arm|ground|cam [ota]   build + upload firmware
+#   selftest             dashboard self-test (no hardware), prints PASS/FAIL
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PY="$ROOT/ml/.venv/bin/python"
+FW="$ROOT/src/dumme_firmware/firmware"
+
+serial_cmd() {  # serial_cmd <port> <line>: opens the port (restarts the ground board), waits for pairing, sends line
+  "$PY" - "$1" "$2" <<'EOF'
+import sys, time, serial
+port, line = sys.argv[1], sys.argv[2]
+s = serial.Serial(); s.port, s.baudrate, s.timeout = port, 115200, 0.2
+s.dtr = s.rts = False; s.open()
+end, nxt = time.time() + 15, 0
+while time.time() < end:
+    if time.time() > nxt:
+        s.write(b"?\n"); nxt = time.time() + 1
+    r = s.readline().decode(errors="replace").strip()
+    if r.startswith("#"): print(r)
+    if r.lstrip("# ").startswith("STATUS"):
+        break
+else:
+    sys.exit("no reply from the arm on " + port)
+if line == "?":
+    sys.exit()
+s.reset_input_buffer(); s.write((line + "\n").encode())
+for _ in range(10):
+    r = s.readline().decode(errors="replace").strip()
+    if r and not r.startswith("#"):
+        print(r); break
+else:
+    print("(no reply)")
+EOF
+}
+
+first_port() { ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null | head -1; }
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  dashboard) cd "$ROOT" && exec "$PY" tools/dashboard/server.py "$@" ;;
+  selftest)  cd "$ROOT" && "$PY" tools/dashboard/server.py --selftest && echo PASS || { echo FAIL; exit 1; } ;;
+  ports)
+    for p in /dev/ttyUSB* /dev/ttyACM*; do
+      [ -e "$p" ] || continue
+      kind=$("$PY" - "$p" <<'EOF'
+import sys, time, serial
+s = serial.Serial(); s.port, s.baudrate, s.timeout = sys.argv[1], 115200, 0.2
+s.dtr = s.rts = False
+try: s.open()
+except Exception as e: print("busy/unreadable:", e); sys.exit()
+end, seen = time.time() + 4, ""
+s.write(b"?\n")
+while time.time() < end:
+    l = s.readline().decode(errors="replace")
+    seen += l
+    if "ground" in l: print("ground board"); break
+    if l.startswith("STATUS"): print("arm (direct USB)"); break
+else:
+    print("unknown" + (": " + seen.strip().splitlines()[-1] if seen.strip() else ""))
+EOF
+)
+      echo "$p: $kind"
+    done ;;
+  status) serial_cmd "${1:-$(first_port)}" "?" ;;
+  move)   [ $# -ge 4 ] || { echo "usage: dumme move b s e w [port]"; exit 1; }
+          serial_cmd "${5:-$(first_port)}" "$1 $2 $3 $4" ;;
+  cam)    curl -s -m 4 http://dumme-cam.local/ || echo "camera not reachable (dumme-cam.local)" ;;
+  flash)
+    board="${1:-}"; ota="${2:-}"
+    case "$board" in
+      arm)    cd "$FW/dumme_control"; if [ "$ota" = ota ]; then pio run -e ota -t upload; else pio run -e esp32dev -t upload; fi ;;
+      ground) cd "$FW/dumme_ground";  pio run -t upload ;;
+      cam)    cd "$FW/dumme_cam";     if [ "$ota" = ota ]; then pio run -e ota -t upload; else pio run -e esp32cam -t upload; fi ;;
+      *) echo "usage: dumme flash arm|ground|cam [ota]"; exit 1 ;;
+    esac ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

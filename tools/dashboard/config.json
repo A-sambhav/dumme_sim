@@ -1,0 +1,18 @@
+{
+  "limits": {
+    "base": [20, 180],
+    "shoulder": [0, 180],
+    "elbow": [0, 180],
+    "wrist": [0, 180]
+  },
+  "poses": {
+    "home": [90, 90, 90, 90],
+    "look_up": [90, 90, 90, 60],
+    "printer": [90, 75, 120, 130]
+  },
+  "camera": "http://dumme-cam.local:81/stream",
+  "hfov": 60.0,
+  "find_person": {"min": 45, "max": 150, "step": 10, "conf": 0.4},
+  "follow_hand": {"seconds": 30, "gain": 0.5, "deadband": 2.0, "base_range": [30, 160], "wrist_range": [45, 140]},
+  "wave": {"swings": 3, "amplitude": 25}
+}
